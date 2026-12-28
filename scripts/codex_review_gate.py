@@ -286,6 +286,6 @@ if __name__ == '__main__':
         raise SystemExit(verify_summary_change(repo, int(os.environ['PR_NUMBER']), base))
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_run':
         raise SystemExit(verify_ci_completion(repo, int(os.environ['CI_RUN_ID']), base))
-    if os.environ.get('GITHUB_EVENT_NAME') == 'push':
+    if os.environ.get('GITHUB_EVENT_NAME') in ('push', 'workflow_dispatch'):
         raise SystemExit(verify_base_update(repo, base))
     raise SystemExit('Unsupported event')
