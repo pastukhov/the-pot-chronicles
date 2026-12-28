@@ -20,6 +20,11 @@ def comment(state, user=gate.BOT):
 
 
 class ReviewGateTests(unittest.TestCase):
+    def setUp(self):
+        mocked = patch.object(gate, 'ci_passed', return_value=True)
+        self.ci = mocked.start()
+        self.addCleanup(mocked.stop)
+
     def test_exact_clean_review_only(self):
         self.assertEqual(gate.status([comment(GOOD)], SHA), 'passed')
         self.assertEqual(gate.status([comment(GOOD)], BASE), 'waiting')
@@ -72,6 +77,74 @@ class ReviewGateTests(unittest.TestCase):
         with patch.object(gate, 'current_head', return_value=False), patch.object(gate, 'publish') as publish:
             self.assertEqual(gate.verify('owner/repo', 10, SHA, BASE), 1)
             publish.assert_not_called()
+
+
+class CIProofTests(unittest.TestCase):
+    repo = 'owner/repo'
+    number = 10
+
+    def run(self, *args, **kwargs):
+        return super().run(*args, **kwargs)
+
+    def workflow_run(self, path, ident=1, **overrides):
+        result = {
+            'id': ident, 'run_attempt': 1, 'path': path,
+            'name': gate.EXPECTED_CI[path][0], 'event': 'pull_request',
+            'head_sha': SHA, 'head_repository': {'full_name': self.repo},
+            'status': 'completed', 'conclusion': 'success',
+            'pull_requests': [{'number': self.number, 'head': {'sha': SHA},
+                               'base': {'sha': BASE, 'ref': 'main',
+                                        'repo': {'url': f'https://api.github.com/repos/{self.repo}'}}}],
+        }
+        result.update(overrides)
+        return result
+
+    def test_exact_head_base_association(self):
+        path = next(iter(gate.EXPECTED_CI))
+        run = self.workflow_run(path)
+        self.assertTrue(gate.association(run, self.repo, self.number, SHA, BASE))
+        self.assertFalse(gate.association(run, self.repo, self.number, SHA, SHA))
+        self.assertFalse(gate.association(run, self.repo, 11, SHA, BASE))
+        self.assertFalse(gate.association(dict(run, event='push'), self.repo, self.number, SHA, BASE))
+        self.assertFalse(gate.association(dict(run, pull_requests=[]), self.repo, self.number, SHA, BASE))
+
+    def test_missing_failed_or_skipped_ci_cannot_pass(self):
+        paths = list(gate.EXPECTED_CI)
+        run = self.workflow_run(paths[0])
+        with patch.object(gate, 'api_pages', return_value=[{'workflow_runs': []}]):
+            self.assertFalse(gate.ci_passed(self.repo, self.number, SHA, BASE))
+        with patch.object(gate, 'api_pages', return_value=[{'workflow_runs': [
+                run, dict(run, id=2, conclusion='failure')]}]):
+            self.assertFalse(gate.ci_passed(self.repo, self.number, SHA, BASE))
+        jobs = [{'name': name, 'status': 'completed', 'conclusion': 'skipped'}
+                for name in gate.EXPECTED_CI[paths[0]][1]]
+        with patch.object(gate, 'api_pages', side_effect=[
+                [{'workflow_runs': [run]}], [{'jobs': jobs}]]):
+            self.assertFalse(gate.ci_passed(self.repo, self.number, SHA, BASE))
+
+    def test_all_required_workflows_and_jobs_pass(self):
+        pages = []
+        for idx, (path, (_, names)) in enumerate(gate.EXPECTED_CI.items(), 1):
+            pages += [[{'workflow_runs': [self.workflow_run(path, idx)]}],
+                      [{'jobs': [{'name': name, 'status': 'completed', 'conclusion': 'success'}
+                                 for name in names]}]]
+        with patch.object(gate, 'api_pages', side_effect=pages):
+            self.assertTrue(gate.ci_passed(self.repo, self.number, SHA, BASE))
+
+    def test_workflow_completion_uses_api_verified_association(self):
+        path = next(iter(gate.EXPECTED_CI))
+        run = self.workflow_run(path)
+        with patch.object(gate, 'api_json', return_value=run), patch.object(gate, 'verify', return_value=0) as verify:
+            self.assertEqual(gate.verify_ci_completion(self.repo, 1, BASE), 0)
+            verify.assert_called_once_with(self.repo, self.number, SHA, BASE)
+        with patch.object(gate, 'api_json', return_value=dict(run, event='push')), patch.object(gate, 'verify') as verify:
+            self.assertEqual(gate.verify_ci_completion(self.repo, 1, BASE), 1)
+            verify.assert_not_called()
+
+    def test_ci_failure_after_review_revokes_success(self):
+        with patch.object(gate, 'current_head', return_value=True), patch.object(gate, 'wait', return_value=0), patch.object(gate, 'ci_passed', side_effect=[True, False]), patch.object(gate, 'publish') as publish:
+            self.assertEqual(gate.verify(self.repo, self.number, SHA, BASE), 1)
+            self.assertEqual([x.args[2] for x in publish.call_args_list], ['pending', 'failure'])
 
 
 if __name__ == '__main__':

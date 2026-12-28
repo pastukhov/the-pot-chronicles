@@ -65,10 +65,59 @@ def wait(repo, number, sha, attempts=60):
 
 
 CONTEXT = 'Codex review (trusted)'
+EXPECTED_CI = {
+    '.github/workflows/pr.yml': ('Verify pull request', {'Site build and scripts'}),
+}
+
 
 
 def api_json(endpoint):
     return json.loads(subprocess.check_output(['gh', 'api', endpoint], timeout=30))
+
+
+def api_pages(endpoint):
+    return json.loads(subprocess.check_output(
+        ['gh', 'api', '--paginate', '--slurp', endpoint], timeout=30))
+
+
+def association(run, repo, number, sha, base):
+    expected = EXPECTED_CI.get(run.get('path'))
+    if (expected is None or run.get('name') != expected[0]
+            or run.get('event') != 'pull_request' or run.get('head_sha') != sha
+            or (run.get('head_repository') or {}).get('full_name', '').lower() != repo.lower()):
+        return False
+    matches = [p for p in (run.get('pull_requests') or [])
+               if p.get('number') == number
+               and p.get('head', {}).get('sha') == sha
+               and p.get('base', {}).get('sha') == base
+               and p.get('base', {}).get('ref') == 'main'
+               and (p.get('base', {}).get('repo') or {}).get('url', '').lower()
+                   == f'https://api.github.com/repos/{repo}'.lower()]
+    return len(matches) == 1
+
+
+def ci_passed(repo, number, sha, base):
+    # Check all required workflows on this exact PR head/base, including the
+    # latest rerun and every expected job (workflow success can mask skips).
+    for path, (_, expected_jobs) in EXPECTED_CI.items():
+        filename = path.rsplit('/', 1)[1]
+        endpoint = (f'repos/{repo}/actions/workflows/{filename}/runs'
+                    f'?event=pull_request&head_sha={sha}&per_page=100')
+        runs = [r for page in api_pages(endpoint) for r in page['workflow_runs']
+                if association(r, repo, number, sha, base)]
+        if not runs:
+            return False
+        run = max(runs, key=lambda r: (r['id'], r.get('run_attempt', 0)))
+        if run.get('status') != 'completed' or run.get('conclusion') != 'success':
+            return False
+        jobs = [j for page in api_pages(
+            f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+                for j in page['jobs']]
+        for name in expected_jobs:
+            matching = [j for j in jobs if j.get('name') == name]
+            if len(matching) != 1 or matching[0].get('status') != 'completed'                     or matching[0].get('conclusion') != 'success':
+                return False
+    return True
 
 
 def current_head(repo, number, sha, base):
@@ -91,13 +140,16 @@ def publish(repo, sha, state, description):
 
 
 def verify(repo, number, sha, base):
-    # These are values from the pull_request_target event, never PR files.
+    # Revisions come from authenticated GitHub API data, never PR files.
     if not all(re.fullmatch(r'[0-9a-f]{40}', value) for value in (sha, base)):
         raise ValueError('Invalid event revision')
     if not current_head(repo, number, sha, base):
         return 1
     publish(repo, sha, 'pending', 'Waiting for clean Codex review')
     try:
+        if not ci_passed(repo, number, sha, base):
+            publish(repo, sha, 'failure', 'Required exact-head CI did not pass')
+            return 1
         if wait(repo, number, sha) != 0:
             publish(repo, sha, 'failure', 'Codex review did not pass')
             return 1
@@ -106,7 +158,10 @@ def verify(repo, number, sha, base):
         if not current_head(repo, number, sha, base):
             publish(repo, sha, 'failure', 'PR head or base changed')
             return 1
-        publish(repo, sha, 'success', 'Clean Codex review of exact PR head')
+        if not ci_passed(repo, number, sha, base):
+            publish(repo, sha, 'failure', 'Required exact-head CI changed')
+            return 1
+        publish(repo, sha, 'success', 'Clean Codex review and exact-head CI')
         return 0
     except Exception:
         publish(repo, sha, 'failure', 'Unable to verify Codex review')
@@ -122,9 +177,24 @@ def verify_summary_change(repo, number, base):
     return verify(repo, number, pr['head']['sha'], base)
 
 
+def verify_ci_completion(repo, run_id, base):
+    # workflow_run is the privileged default-branch workflow. Re-read the
+    # run, never accept an artifact or a PR-supplied run/commit mapping.
+    run = api_json(f'repos/{repo}/actions/runs/{run_id}')
+    prs = run.get('pull_requests') or []
+    if run.get('status') != 'completed' or len(prs) != 1:
+        return 1
+    pr = prs[0]
+    number, sha = pr['number'], run.get('head_sha')
+    if not association(run, repo, number, sha, base):
+        return 1
+    return verify(repo, number, sha, base)
+
+
 if __name__ == '__main__':
-    repo, number, base = (os.environ['GITHUB_REPOSITORY'], int(os.environ['PR_NUMBER']),
-                          os.environ['PR_BASE'])
+    repo, base = os.environ['GITHUB_REPOSITORY'], os.environ['PR_BASE']
     if os.environ.get('GITHUB_EVENT_NAME') == 'issue_comment':
-        raise SystemExit(verify_summary_change(repo, number, base))
-    raise SystemExit(verify(repo, number, os.environ['PR_HEAD'], base))
+        raise SystemExit(verify_summary_change(repo, int(os.environ['PR_NUMBER']), base))
+    if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_run':
+        raise SystemExit(verify_ci_completion(repo, int(os.environ['CI_RUN_ID']), base))
+    raise SystemExit('Unsupported event')
