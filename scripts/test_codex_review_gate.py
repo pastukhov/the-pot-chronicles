@@ -47,6 +47,27 @@ class ReviewGateTests(unittest.TestCase):
             self.assertEqual(gate.verify('owner/repo', 10, SHA, BASE), 1)
             self.assertEqual([x.args[2] for x in publish.call_args_list], ['pending', 'failure'])
 
+    def test_summary_change_rechecks_latest_head(self):
+        pr = {'state': 'open', 'head': {'sha': SHA}, 'base': {'sha': BASE, 'ref': 'main'}}
+        with patch.object(gate, 'api_json', return_value=pr),              patch.object(gate, 'verify', return_value=0) as verify:
+            self.assertEqual(gate.verify_summary_change('owner/repo', 10, BASE), 0)
+            verify.assert_called_once_with('owner/repo', 10, SHA, BASE)
+
+    def test_summary_change_with_outdated_base_cannot_publish(self):
+        pr = {'state': 'open', 'head': {'sha': SHA}, 'base': {'sha': SHA, 'ref': 'main'}}
+        with patch.object(gate, 'api_json', return_value=pr),              patch.object(gate, 'verify') as verify:
+            self.assertEqual(gate.verify_summary_change('owner/repo', 10, BASE), 1)
+            verify.assert_not_called()
+
+    def test_late_summary_and_rereview_replace_previous_status(self):
+        pr = {'state': 'open', 'head': {'sha': SHA}, 'base': {'sha': BASE, 'ref': 'main'}}
+        with patch.object(gate, 'api_json', return_value=pr),              patch.object(gate, 'current_head', return_value=True),              patch.object(gate, 'wait', side_effect=[1, 0, 1]),              patch.object(gate, 'publish') as publish:
+            self.assertEqual(gate.verify_summary_change('owner/repo', 10, BASE), 1)
+            self.assertEqual(gate.verify_summary_change('owner/repo', 10, BASE), 0)
+            self.assertEqual(gate.verify_summary_change('owner/repo', 10, BASE), 1)
+            self.assertEqual([x.args[2] for x in publish.call_args_list],
+                             ['pending', 'failure', 'pending', 'success', 'pending', 'failure'])
+
     def test_stale_event_never_writes_status(self):
         with patch.object(gate, 'current_head', return_value=False), patch.object(gate, 'publish') as publish:
             self.assertEqual(gate.verify('owner/repo', 10, SHA, BASE), 1)

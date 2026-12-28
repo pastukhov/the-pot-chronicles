@@ -113,6 +113,18 @@ def verify(repo, number, sha, base):
         raise
 
 
+def verify_summary_change(repo, number, base):
+    # issue_comment runs the installed main workflow; resolve the current PR
+    # directly from GitHub rather than using a SHA in the comment.
+    pr = api_json(f'repos/{repo}/pulls/{number}')
+    if pr['state'] != 'open' or pr['base']['ref'] != 'main' or pr['base']['sha'] != base:
+        return 1
+    return verify(repo, number, pr['head']['sha'], base)
+
+
 if __name__ == '__main__':
-    raise SystemExit(verify(os.environ['GITHUB_REPOSITORY'], int(os.environ['PR_NUMBER']),
-                            os.environ['PR_HEAD'], os.environ['PR_BASE']))
+    repo, number, base = (os.environ['GITHUB_REPOSITORY'], int(os.environ['PR_NUMBER']),
+                          os.environ['PR_BASE'])
+    if os.environ.get('GITHUB_EVENT_NAME') == 'issue_comment':
+        raise SystemExit(verify_summary_change(repo, number, base))
+    raise SystemExit(verify(repo, number, os.environ['PR_HEAD'], base))
