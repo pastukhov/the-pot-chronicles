@@ -12,14 +12,14 @@ permissions:
   issues: read
   statuses: write
 
-concurrency:
-  group: trusted-codex-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: Verify Codex review from trusted base
     if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && github.event.comment.user.id == 199175422 && github.event.comment.user.type == 'Bot')
+    # An untrusted issue comment must not cancel an active review check.
+    concurrency:
+      group: trusted-codex-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
