@@ -116,7 +116,9 @@ class PatchPolicyTests(unittest.TestCase):
              patch.object(promotion, 'write_api', return_value={'merged': True, 'sha': MERGED}) as write, \
              patch.object(promotion, 'ensure_deployed') as deploy:
             promotion.merge_patch(REPO, PR, BASE, URL)
-            self.assertEqual(write.call_args.args[1], {'sha': HEAD, 'merge_method': 'squash'})
+            self.assertEqual(write.call_args.args[1], {'sha': HEAD, 'merge_method': 'squash',
+                          'commit_title': 'chore(deps): promote verified patch (#8)',
+                          'commit_message': f'Verified Dependabot head: {HEAD}'})
             deploy.assert_called_once_with(REPO, MERGED)
 
 

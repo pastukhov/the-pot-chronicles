@@ -248,7 +248,9 @@ def merge_patch(repo, pr, base, url):
     if protected_main(repo) != base:
         raise RuntimeError('Main changed before protected merge')
     result = write_api(f'repos/{repo}/pulls/{number}/merge',
-                       {'sha': sha, 'merge_method': 'squash'}, method='PUT')
+                       {'sha': sha, 'merge_method': 'squash',
+                        'commit_title': f'chore(deps): promote verified patch (#{number})',
+                        'commit_message': f'Verified Dependabot head: {sha}'}, method='PUT')
     merged_sha = result.get('sha')
     if result.get('merged') is not True or not is_sha(merged_sha):
         raise RuntimeError('Protected merge not confirmed')
