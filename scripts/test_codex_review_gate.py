@@ -83,8 +83,9 @@ class CIProofTests(unittest.TestCase):
     repo = 'owner/repo'
     number = 10
 
-    def run(self, *args, **kwargs):
-        return super().run(*args, **kwargs)
+    def test_paginated_json_without_slurp(self):
+        self.assertEqual(gate.decode_pages('[1,2]\n[3]'), [[1,2], [3]])
+        self.assertEqual(gate.decode_pages('{"a":1}{"a":2}'), [{'a': 1}, {'a': 2}])
 
     def workflow_run(self, path, ident=1, **overrides):
         result = {

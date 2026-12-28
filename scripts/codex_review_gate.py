@@ -47,8 +47,7 @@ def wait(repo, number, sha, attempts=60):
     print(f'Waiting for Codex on PR #{number}, revision {sha}', flush=True)
     for _ in range(attempts):
         try:
-            pages = json.loads(subprocess.check_output(
-                ['gh', 'api', '--paginate', '--slurp', endpoint], timeout=30))
+            pages = api_pages(endpoint)
             result = status((item for page in pages for item in page), sha)
         except (OSError, subprocess.SubprocessError, ValueError):
             print('Unable to read review, retrying.', flush=True)
@@ -75,9 +74,21 @@ def api_json(endpoint):
     return json.loads(subprocess.check_output(['gh', 'api', endpoint], timeout=30))
 
 
+def decode_pages(raw):
+    # gh versions without --slurp emit successive JSON documents.
+    decoder = json.JSONDecoder()
+    documents = []
+    remaining = raw.lstrip()
+    while remaining:
+        item, end = decoder.raw_decode(remaining)
+        documents.append(item)
+        remaining = remaining[end:].lstrip()
+    return documents
+
+
 def api_pages(endpoint):
-    return json.loads(subprocess.check_output(
-        ['gh', 'api', '--paginate', '--slurp', endpoint], timeout=30))
+    return decode_pages(subprocess.check_output(
+        ['gh', 'api', '--paginate', endpoint], timeout=30).decode('utf-8'))
 
 
 def association(run, repo, number, sha, base):
