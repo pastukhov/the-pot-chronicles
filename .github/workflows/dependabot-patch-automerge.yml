@@ -1,0 +1,38 @@
+name: Dependabot patch promotion
+on:
+  workflow_run:
+    workflows: [Trusted Codex review]
+    types: [completed]
+
+# Disabled until separate owner approval and real canary. No repository
+# setting, credential or variable is changed by installing this draft.
+permissions: {}
+
+jobs:
+  promote:
+    if: vars.DEPENDABOT_PATCH_AUTOMERGE == 'enabled' && github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: dependabot-patch-promotion
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+      issues: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/patch_automerge.py
+            scripts/codex_review_gate.py
+          sparse-checkout-cone-mode: false
+      - name: Promote one verified patch then confirm exact Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/patch_automerge.py
