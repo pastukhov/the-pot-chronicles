@@ -1,6 +1,7 @@
-"""Check the Codex app's PR summary for this exact revision, without posting."""
+"""Publish a trusted exact-head commit status from base-branch code only."""
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -63,6 +64,55 @@ def wait(repo, number, sha, attempts=60):
     return 1
 
 
+CONTEXT = 'Codex review (trusted)'
+
+
+def api_json(endpoint):
+    return json.loads(subprocess.check_output(['gh', 'api', endpoint], timeout=30))
+
+
+def current_head(repo, number, sha, base):
+    pr = api_json(f'repos/{repo}/pulls/{number}')
+    return (pr['state'] == 'open'
+            and pr['head']['sha'] == sha
+            and pr['base']['sha'] == base
+            and pr['base']['ref'] == 'main')
+
+
+def publish(repo, sha, state, description):
+    payload = {'state': state, 'context': CONTEXT, 'description': description}
+    server = os.getenv('GITHUB_SERVER_URL')
+    run = os.getenv('GITHUB_RUN_ID')
+    if server and run:
+        payload['target_url'] = f'{server}/{repo}/actions/runs/{run}'
+    subprocess.run(
+        ['gh', 'api', '--method', 'POST', f'repos/{repo}/statuses/{sha}', '--input', '-'],
+        input=json.dumps(payload), text=True, check=True, timeout=30)
+
+
+def verify(repo, number, sha, base):
+    # These are values from the pull_request_target event, never PR files.
+    if not all(re.fullmatch(r'[0-9a-f]{40}', value) for value in (sha, base)):
+        raise ValueError('Invalid event revision')
+    if not current_head(repo, number, sha, base):
+        return 1
+    publish(repo, sha, 'pending', 'Waiting for clean Codex review')
+    try:
+        if wait(repo, number, sha) != 0:
+            publish(repo, sha, 'failure', 'Codex review did not pass')
+            return 1
+        # The PR may have changed while polling; never report success for a
+        # stale revision or outdated trusted base.
+        if not current_head(repo, number, sha, base):
+            publish(repo, sha, 'failure', 'PR head or base changed')
+            return 1
+        publish(repo, sha, 'success', 'Clean Codex review of exact PR head')
+        return 0
+    except Exception:
+        publish(repo, sha, 'failure', 'Unable to verify Codex review')
+        raise
+
+
 if __name__ == '__main__':
-    raise SystemExit(wait(os.environ['GITHUB_REPOSITORY'], int(os.environ['PR_NUMBER']),
-                          os.environ['PR_HEAD']))
+    raise SystemExit(verify(os.environ['GITHUB_REPOSITORY'], int(os.environ['PR_NUMBER']),
+                            os.environ['PR_HEAD'], os.environ['PR_BASE']))

@@ -1,29 +1,37 @@
-name: Review pull request
+name: Trusted Codex review
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
   pull-requests: read
+  issues: read
+  statuses: write
 
 concurrency:
-  group: codex-review-${{ github.event.pull_request.number }}
+  group: trusted-codex-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   review:
-    name: Codex review
+    name: Verify Codex review from trusted base
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 18
     steps:
+      # pull_request_target loads the workflow from the base branch.
+      # Never checkout PR head, execute PR artifacts or trust PR-owned scripts.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
+          sparse-checkout: scripts/codex_review_gate.py
+          sparse-checkout-cone-mode: false
       - name: Require completed clean review of the current PR head
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python3 scripts/codex_review_gate.py
