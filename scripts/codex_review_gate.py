@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import time
+from urllib.parse import urlencode
 
 BOT = 199175422  # chatgpt-codex-connector[bot]
 HEADER = '<!-- codex-pull-request-review-summary -->'
@@ -58,7 +59,8 @@ def wait(repo, number, sha, attempts=60):
             if result == 'blocked':
                 print('::error::Check Codex findings, review status and summary format.')
                 return 1
-        time.sleep(15)
+        if attempts > 1:
+            time.sleep(15)
     print('::error::No completed Codex review for this revision. Request @codex review on the PR.')
     return 1
 
@@ -91,31 +93,79 @@ def api_pages(endpoint):
         ['gh', 'api', '--paginate', endpoint], timeout=30).decode('utf-8'))
 
 
-def association(run, repo, number, sha, base):
+def run_origin(run, repo, pr, base):
+    expected = EXPECTED_CI.get(run.get('path'))
+    return (expected is not None and run.get('name') == expected[0]
+            and run.get('event') == 'pull_request'
+            and pr.get('state') == 'open'
+            and pr.get('base', {}).get('ref') == 'main'
+            and pr['base'].get('sha') == base
+            and (pr['base'].get('repo') or {}).get('full_name', '').lower() == repo.lower()
+            and (run.get('head_repository') or {}).get('full_name', '').lower()
+                == (pr.get('head', {}).get('repo') or {}).get('full_name', '').lower()
+            and run.get('head_branch') == pr.get('head', {}).get('ref'))
+
+
+def association(run, repo, pr, sha, base):
+    if not run_origin(run, repo, pr, base) or run.get('head_sha') != sha:
+        return False
+    if pr['head'].get('sha') != sha:
+        return False
+    # Some fork-origin runs omit pull_requests. Resolving their origin can
+    # refresh the current status, but cannot prove which base was tested.
+    # Fail closed unless GitHub associates the run with the exact base.
+    entries = run.get('pull_requests') or []
+    if not entries:
+        return False
+    matches = [p for p in entries
+              if p.get('number') == pr['number']
+              and p.get('head', {}).get('sha') == sha
+              and p.get('base', {}).get('sha') == base
+              and p.get('base', {}).get('ref') == 'main'
+              and (p.get('base', {}).get('repo') or {}).get('url', '').lower()
+                  == f'https://api.github.com/repos/{repo}'.lower()]
+    return len(matches) == 1
+
+
+def resolve_run_pr(repo, run, base):
     expected = EXPECTED_CI.get(run.get('path'))
     if (expected is None or run.get('name') != expected[0]
-            or run.get('event') != 'pull_request' or run.get('head_sha') != sha
-            or (run.get('head_repository') or {}).get('full_name', '').lower() != repo.lower()):
-        return False
-    matches = [p for p in (run.get('pull_requests') or [])
-               if p.get('number') == number
-               and p.get('head', {}).get('sha') == sha
-               and p.get('base', {}).get('sha') == base
-               and p.get('base', {}).get('ref') == 'main'
-               and (p.get('base', {}).get('repo') or {}).get('url', '').lower()
-                   == f'https://api.github.com/repos/{repo}'.lower()]
-    return len(matches) == 1
+            or run.get('event') != 'pull_request' or run.get('status') != 'completed'):
+        return None
+    entries = run.get('pull_requests') or []
+    if len(entries) == 1:
+        pr = api_json(f"repos/{repo}/pulls/{entries[0]['number']}")
+        return pr if run_origin(run, repo, pr, base) else None
+    if entries:
+        return None
+    origin = (run.get('head_repository') or {}).get('full_name', '')
+    branch = run.get('head_branch')
+    if '/' not in origin or not branch:
+        return None
+    query = urlencode({'state': 'open', 'base': 'main', 'head': f'{origin.split("/")[0]}:{branch}',
+                      'per_page': 100})
+    candidates = [p for page in api_pages(f'repos/{repo}/pulls?{query}') for p in page
+                  if run_origin(run, repo, p, base)]
+    return candidates[0] if len(candidates) == 1 else None
+
 
 
 def ci_passed(repo, number, sha, base):
     # Check all required workflows on this exact PR head/base, including the
     # latest rerun and every expected job (workflow success can mask skips).
+    pr = api_json(f'repos/{repo}/pulls/{number}')
+    # A run's pull_requests association can reflect the current PR rather
+    # than its historical base. Require the exact base to be an ancestor of
+    # the tested head so the checked tree already contains the base update.
+    comparison = api_json(f'repos/{repo}/compare/{base}...{sha}')
+    if comparison.get('behind_by') != 0:
+        return False
     for path, (_, expected_jobs) in EXPECTED_CI.items():
         filename = path.rsplit('/', 1)[1]
         endpoint = (f'repos/{repo}/actions/workflows/{filename}/runs'
                     f'?event=pull_request&head_sha={sha}&per_page=100')
         runs = [r for page in api_pages(endpoint) for r in page['workflow_runs']
-                if association(r, repo, number, sha, base)]
+                if association(r, repo, pr, sha, base)]
         if not runs:
             return False
         run = max(runs, key=lambda r: (r['id'], r.get('run_attempt', 0)))
@@ -126,7 +176,8 @@ def ci_passed(repo, number, sha, base):
                 for j in page['jobs']]
         for name in expected_jobs:
             matching = [j for j in jobs if j.get('name') == name]
-            if len(matching) != 1 or matching[0].get('status') != 'completed'                     or matching[0].get('conclusion') != 'success':
+            if (len(matching) != 1 or matching[0].get('status') != 'completed'
+                    or matching[0].get('conclusion') != 'success'):
                 return False
     return True
 
@@ -150,7 +201,7 @@ def publish(repo, sha, state, description):
         input=json.dumps(payload), text=True, check=True, timeout=30)
 
 
-def verify(repo, number, sha, base):
+def verify(repo, number, sha, base, attempts=60):
     # Revisions come from authenticated GitHub API data, never PR files.
     if not all(re.fullmatch(r'[0-9a-f]{40}', value) for value in (sha, base)):
         raise ValueError('Invalid event revision')
@@ -161,7 +212,7 @@ def verify(repo, number, sha, base):
         if not ci_passed(repo, number, sha, base):
             publish(repo, sha, 'failure', 'Required exact-head CI did not pass')
             return 1
-        if wait(repo, number, sha) != 0:
+        if wait(repo, number, sha, attempts=attempts) != 0:
             publish(repo, sha, 'failure', 'Codex review did not pass')
             return 1
         # The PR may have changed while polling; never report success for a
@@ -189,17 +240,44 @@ def verify_summary_change(repo, number, base):
 
 
 def verify_ci_completion(repo, run_id, base):
-    # workflow_run is the privileged default-branch workflow. Re-read the
-    # run, never accept an artifact or a PR-supplied run/commit mapping.
+    # A late run may cancel another job in this PR's concurrency group.
+    # Always resolve the currently open head; stale run data is never proof.
     run = api_json(f'repos/{repo}/actions/runs/{run_id}')
-    prs = run.get('pull_requests') or []
-    if run.get('status') != 'completed' or len(prs) != 1:
+    pr = resolve_run_pr(repo, run, base)
+    if pr is None:
         return 1
-    pr = prs[0]
-    number, sha = pr['number'], run.get('head_sha')
-    if not association(run, repo, number, sha, base):
+    return verify(repo, pr['number'], pr['head']['sha'], base)
+
+
+def verify_base_update(repo, base):
+    # Trusted main push. The PR API may temporarily return the old base SHA;
+    # never leave an earlier success in place on that account.
+    main = api_json(f'repos/{repo}/branches/main')
+    if main['commit']['sha'] != base:
         return 1
-    return verify(repo, number, sha, base)
+    pulls = [p for page in api_pages(f'repos/{repo}/pulls?state=open&base=main&per_page=100')
+              for p in page]
+    had_error = False
+    for listed in pulls:
+        try:
+            number = listed['number']
+            pr = api_json(f'repos/{repo}/pulls/{number}')
+            if pr['state'] != 'open' or pr['base']['ref'] != 'main':
+                continue
+            sha = pr['head']['sha']
+            # Avoid invalidating current proof from an older trusted push run.
+            if api_json(f'repos/{repo}/branches/main')['commit']['sha'] != base:
+                return 1
+            if pr['base']['sha'] != base:
+                publish(repo, sha, 'failure', 'Main advanced; exact-base CI required')
+                continue
+            # verify republishes pending/failure when the proof is not available.
+            verify(repo, number, sha, base, attempts=1)
+        except Exception as exc:
+            # One PR's API failure must not stop revalidating all other heads.
+            print(f'::error::Unable to revalidate PR: {type(exc).__name__}')
+            had_error = True
+    return int(had_error)
 
 
 if __name__ == '__main__':
@@ -208,4 +286,6 @@ if __name__ == '__main__':
         raise SystemExit(verify_summary_change(repo, int(os.environ['PR_NUMBER']), base))
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_run':
         raise SystemExit(verify_ci_completion(repo, int(os.environ['CI_RUN_ID']), base))
+    if os.environ.get('GITHUB_EVENT_NAME') == 'push':
+        raise SystemExit(verify_base_update(repo, base))
     raise SystemExit('Unsupported event')
